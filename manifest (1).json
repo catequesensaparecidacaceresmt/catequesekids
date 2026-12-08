@@ -1,0 +1,16 @@
+{
+  "background_color": "#ffffff",
+  "dir": "ltr",
+  "display": "standalone",
+  "name": "Catequese Kids - Jornada da Fé",
+  "orientation": "any",
+  "scope": "/",
+  "short_name": "Catequese Kids",
+  "start_url": "/",
+  "theme_color": "#ffffff",
+  "description": "Aprender, rezar e crescer na fé juntos",
+  "lang": "pt",
+  "categories": [
+    "education"
+  ]
+}
