@@ -616,7 +616,6 @@
     let db = null;
     let firebaseReady = false;
     let activeGameTimer = null;
-    let cloudUnsubscribe = null;
 
     function getSeededData() {
       return {
@@ -818,6 +817,7 @@
       return {
         settings,
         selectedHomeTurma: 'Pré-Eucaristia',
+        selectedRankingTurma: 'Pré-Eucaristia',
         activeTab: 'home',
         session: null,
         students: seed.students,
@@ -844,27 +844,22 @@
         if (!raw) return null;
         const parsed = JSON.parse(raw);
         const base = createInitialState();
-        const mergedSettings = {
-          ...base.settings,
-          ...(parsed.settings || {}),
-          enabledGames: {
-            ...base.settings.enabledGames,
-            ...((parsed.settings && parsed.settings.enabledGames) || {})
-          },
-          firebaseConfig: {
-            ...base.settings.firebaseConfig,
-            ...((parsed.settings && parsed.settings.firebaseConfig) || {})
-          }
-        };
-        if (!mergedSettings.firebaseConfig.apiKey && base.settings.firebaseConfig.apiKey) {
-          mergedSettings.firebaseConfig = { ...base.settings.firebaseConfig };
-        }
-
         return {
           ...base,
           ...parsed,
-          settings: mergedSettings,
-          students: Array.isArray(parsed.students) && parsed.students.length > 0 ? parsed.students.map(s => ({
+          settings: {
+            ...base.settings,
+            ...(parsed.settings || {}),
+            enabledGames: {
+              ...base.settings.enabledGames,
+              ...((parsed.settings && parsed.settings.enabledGames) || {})
+            },
+            firebaseConfig: {
+              ...base.settings.firebaseConfig,
+              ...((parsed.settings && parsed.settings.firebaseConfig) || {})
+            }
+          },
+          students: Array.isArray(parsed.students) ? parsed.students.map(s => ({
             ...s,
             turma: normalizeTurmaName(s.turma),
             status: s.status || 'Ativo',
@@ -876,21 +871,21 @@
             seenTrueFalseIds: Array.isArray(s.seenTrueFalseIds) ? s.seenTrueFalseIds : [],
             seenPrayerIds: Array.isArray(s.seenPrayerIds) ? s.seenPrayerIds : []
           })) : base.students,
-          catechists: Array.isArray(parsed.catechists) && parsed.catechists.length > 0 ? parsed.catechists.map(c => ({
+          catechists: Array.isArray(parsed.catechists) ? parsed.catechists.map(c => ({
             ...c,
             turmas: Array.isArray(c.turmas) ? c.turmas.map(normalizeTurmaName) : []
           })) : base.catechists,
-          administrators: Array.isArray(parsed.administrators) && parsed.administrators.length > 0 ? parsed.administrators.map(a => ({
+          administrators: Array.isArray(parsed.administrators) ? parsed.administrators.map(a => ({
             ...a,
             active: a.active !== false
           })) : base.administrators,
           turmaContents: Array.isArray(parsed.turmaContents) && parsed.turmaContents.length > 0
             ? parsed.turmaContents.map(item => ({ ...item, turma: normalizeTurmaName(item.turma) }))
             : base.turmaContents,
-          notices: Array.isArray(parsed.notices) && parsed.notices.length > 0 ? parsed.notices : base.notices,
-          missions: Array.isArray(parsed.missions) && parsed.missions.length > 0 ? parsed.missions : base.missions,
+          notices: Array.isArray(parsed.notices) ? parsed.notices : base.notices,
+          missions: Array.isArray(parsed.missions) ? parsed.missions : base.missions,
           missionSubmissions: Array.isArray(parsed.missionSubmissions) ? parsed.missionSubmissions : [],
-          scores: Array.isArray(parsed.scores) && parsed.scores.length > 0 ? parsed.scores : base.scores,
+          scores: Array.isArray(parsed.scores) ? parsed.scores : base.scores,
           vacationScores: Array.isArray(parsed.vacationScores) ? parsed.vacationScores : [],
           rankingAdjustments: Array.isArray(parsed.rankingAdjustments) ? parsed.rankingAdjustments : [],
           gameAttempts: Array.isArray(parsed.gameAttempts) ? parsed.gameAttempts : [],
@@ -905,28 +900,10 @@
 
     function saveLocalState() {
       try {
-        const toSave = {
-          ...state,
-          session: null
-        };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
       } catch (err) {
         console.error('Erro ao salvar estado local:', err);
       }
-    }
-
-    function mergeCollectionById(localArr, cloudArr) {
-      const map = new Map();
-      for (const item of localArr || []) {
-        if (item && item.id) map.set(String(item.id), item);
-      }
-      for (const item of cloudArr || []) {
-        if (item && item.id) {
-          const prev = map.get(String(item.id)) || {};
-          map.set(String(item.id), { ...prev, ...item });
-        }
-      }
-      return Array.from(map.values());
     }
 
     async function initFirebaseIfConfigured(showNotice = false) {
@@ -940,21 +917,10 @@
       }
 
       try {
-        if (typeof firebase === 'undefined') {
-          firebaseReady = false;
-          db = null;
-          updateCloudFooter();
-          return false;
-        }
         if (!firebase.apps.length) {
           firebase.initializeApp(cfg);
         }
         db = firebase.firestore();
-        try {
-          await db.enablePersistence({ synchronizeTabs: true });
-        } catch (_) {
-          // Ignora caso já tenha sido ativado ou não seja suportado no contexto atual
-        }
         firebaseReady = true;
         updateCloudFooter();
         if (showNotice) {
@@ -993,98 +959,6 @@
       }
     }
 
-    function startRealtimeCloudListeners() {
-      if (!firebaseReady || !db || cloudUnsubscribe) return;
-      try {
-        const unsubSettings = db.collection('appMeta').doc('settings').onSnapshot((doc) => {
-          if (!doc.exists || !doc.data()) return;
-          const d = doc.data();
-          const prevCfg = state.settings.firebaseConfig;
-          state.settings = {
-            ...state.settings,
-            ...d,
-            enabledGames: {
-              ...state.settings.enabledGames,
-              ...(d.enabledGames || {})
-            },
-            firebaseConfig: {
-              ...prevCfg,
-              ...(d.firebaseConfig || {})
-            }
-          };
-          saveLocalState();
-          applyThemeAndSettings();
-          renderHeader();
-        });
-
-        const unsubStudents = db.collection('students').onSnapshot((snap) => {
-          const items = [];
-          snap.forEach(doc => items.push({ id: doc.id, ...doc.data() }));
-          if (items.length > 0) {
-            state.students = items.map(s => ({
-              ...s,
-              turma: normalizeTurmaName(s.turma),
-              status: s.status || 'Ativo',
-              seenQuizIds: Array.isArray(s.seenQuizIds) ? s.seenQuizIds : [],
-              seenBibleIds: Array.isArray(s.seenBibleIds) ? s.seenBibleIds : [],
-              seenCrosswordIds: Array.isArray(s.seenCrosswordIds) ? s.seenCrosswordIds : [],
-              seenHangmanIds: Array.isArray(s.seenHangmanIds) ? s.seenHangmanIds : [],
-              seenMemoryIds: Array.isArray(s.seenMemoryIds) ? s.seenMemoryIds : [],
-              seenTrueFalseIds: Array.isArray(s.seenTrueFalseIds) ? s.seenTrueFalseIds : [],
-              seenPrayerIds: Array.isArray(s.seenPrayerIds) ? s.seenPrayerIds : []
-            }));
-            saveLocalState();
-            if (state.session && state.session.role === 'student') {
-              const me = state.students.find(st => st.id === state.session.id);
-              if (me) state.session.turma = normalizeTurmaName(me.turma);
-            }
-            renderCurrentTab();
-          }
-        });
-
-        const unsubCatechists = db.collection('catechists').onSnapshot((snap) => {
-          const items = [];
-          snap.forEach(doc => items.push({ id: doc.id, ...doc.data() }));
-          if (items.length > 0) {
-            state.catechists = items.map(c => ({
-              ...c,
-              turmas: Array.isArray(c.turmas) ? c.turmas.map(normalizeTurmaName) : []
-            }));
-            saveLocalState();
-          }
-        });
-
-        const unsubAdmins = db.collection('administrators').onSnapshot((snap) => {
-          const items = [];
-          snap.forEach(doc => items.push({ id: doc.id, ...doc.data() }));
-          if (items.length > 0) {
-            state.administrators = items.map(a => ({ ...a, active: a.active !== false }));
-            saveLocalState();
-          }
-        });
-
-        const unsubScores = db.collection('scores').onSnapshot((snap) => {
-          const items = [];
-          snap.forEach(doc => items.push({ id: doc.id, ...doc.data() }));
-          if (items.length > 0) {
-            state.scores = items;
-            saveLocalState();
-            renderHeader();
-          }
-        });
-
-        cloudUnsubscribe = () => {
-          unsubSettings();
-          unsubStudents();
-          unsubCatechists();
-          unsubAdmins();
-          unsubScores();
-        };
-      } catch (_) {
-        // Ignora caso o ambiente não suporte snapshot em tempo real
-      }
-    }
-
     async function syncAllWithCloud(forceShowToast = false) {
       saveLocalState();
       if (!firebaseReady || !db) {
@@ -1117,17 +991,16 @@
           if (col.name === 'appMeta') {
             snap.forEach(doc => {
               if (doc.id === 'settings' && doc.data()) {
-                const d = doc.data();
                 state.settings = {
                   ...state.settings,
-                  ...d,
+                  ...doc.data(),
                   enabledGames: {
                     ...state.settings.enabledGames,
-                    ...(d.enabledGames || {})
+                    ...((doc.data() && doc.data().enabledGames) || {})
                   },
                   firebaseConfig: {
                     ...state.settings.firebaseConfig,
-                    ...(d.firebaseConfig || {})
+                    ...((doc.data() && doc.data().firebaseConfig) || {})
                   }
                 };
               }
@@ -1136,7 +1009,7 @@
             const items = [];
             snap.forEach(doc => items.push({ id: doc.id, ...doc.data() }));
             if (col.name === 'students') {
-              state[col.key] = mergeCollectionById(state[col.key], items).map(s => ({
+              state[col.key] = items.map(s => ({
                 ...s,
                 turma: normalizeTurmaName(s.turma),
                 status: s.status || 'Ativo',
@@ -1149,16 +1022,16 @@
                 seenPrayerIds: Array.isArray(s.seenPrayerIds) ? s.seenPrayerIds : []
               }));
             } else if (col.name === 'catechists') {
-              state[col.key] = mergeCollectionById(state[col.key], items).map(c => ({
+              state[col.key] = items.map(c => ({
                 ...c,
                 turmas: Array.isArray(c.turmas) ? c.turmas.map(normalizeTurmaName) : []
               }));
             } else if (col.name === 'administrators') {
-              state[col.key] = mergeCollectionById(state[col.key], items).map(a => ({ ...a, active: a.active !== false }));
+              state[col.key] = items.map(a => ({ ...a, active: a.active !== false }));
             } else if (col.name === 'turmaContents') {
-              state[col.key] = mergeCollectionById(state[col.key], items).map(c => ({ ...c, turma: normalizeTurmaName(c.turma) }));
+              state[col.key] = items.map(c => ({ ...c, turma: normalizeTurmaName(c.turma) }));
             } else {
-              state[col.key] = mergeCollectionById(state[col.key], items);
+              state[col.key] = items;
             }
           }
         }
@@ -1181,7 +1054,9 @@
         saveLocalState();
         applyThemeAndSettings();
         renderHeader();
-        renderCurrentTab();
+        if (!activeGameTimer) {
+          renderCurrentTab();
+        }
         if (forceShowToast) {
           showToast('Dados sincronizados com a nuvem (Firebase)!', 'success');
         }
@@ -1312,7 +1187,7 @@
 
         if (!forceRun) {
           showToast(`Nova semana catequética iniciada (Semana ${state.settings.currentWeek})! Novos desafios semanais liberados.`, 'info', 4500);
-          if (state.session && state.session.role === 'student') {
+          if (state.session && state.session.role === 'student' && !activeGameTimer) {
             renderCurrentTab();
           }
         }
@@ -1334,10 +1209,16 @@
       const endMs = parseDateTimeWindow(s.regularEndDateTime);
 
       if (startMs !== null && nowMs < startMs) {
-        return { allowed: false, reason: `O Acesso Regular abrirá em ${new Date(startMs).toLocaleString('pt-BR')}.` };
+        return {
+          allowed: false,
+          reason: `O Acesso Regular abrirá em ${new Date(startMs).toLocaleString('pt-BR')}.`
+        };
       }
       if (endMs !== null && nowMs > endMs) {
-        return { allowed: false, reason: `O período do Acesso Regular encerrou em ${new Date(endMs).toLocaleString('pt-BR')}.` };
+        return {
+          allowed: false,
+          reason: `O período do Acesso Regular encerrou em ${new Date(endMs).toLocaleString('pt-BR')}.`
+        };
       }
       return { allowed: true, reason: '' };
     }
@@ -1354,10 +1235,16 @@
       const endMs = parseDateTimeWindow(s.vacationEndDateTime);
 
       if (startMs !== null && nowMs < startMs) {
-        return { allowed: false, reason: `O Modo Férias iniciará em ${new Date(startMs).toLocaleString('pt-BR')}.` };
+        return {
+          allowed: false,
+          reason: `O Modo Férias iniciará em ${new Date(startMs).toLocaleString('pt-BR')}.`
+        };
       }
       if (endMs !== null && nowMs > endMs) {
-        return { allowed: false, reason: `O Modo Férias encerrou em ${new Date(endMs).toLocaleString('pt-BR')}.` };
+        return {
+          allowed: false,
+          reason: `O Modo Férias encerrou em ${new Date(endMs).toLocaleString('pt-BR')}.`
+        };
       }
       return { allowed: true, reason: '' };
     }
@@ -1508,7 +1395,7 @@
     }
 
     // =========================================================================
-    // 7. PONTUAÇÃO, CONQUISTAS/MEDALHAS, AJUSTE MANUAL E RANKINGS
+    // 7. PONTUAÇÃO, CONQUISTAS/MEDALHAS, AJUSTE MANUAL E RANKINGS POR TURMA
     // =========================================================================
     function getStudentTotalPoints(studentId, filterType = 'all') {
       const week = getCurrentWeekNumber();
@@ -1543,11 +1430,36 @@
       const validatedMissions = state.missionSubmissions.filter(m => m.studentId === studentId && m.status === 'validated').length;
 
       return [
-        { id: 'badge-step', title: 'Primeiro Passo na Fé', desc: 'Concluiu seu primeiro jogo catequético', unlocked: attemptsCount >= 1 },
-        { id: 'badge-prayer', title: 'Fiel na Oração', desc: 'Concluiu o desafio Complete a Oração', unlocked: prayerAttempts >= 1 },
-        { id: 'badge-bible', title: 'Explorador da Bíblia', desc: 'Concluiu o desafio Onde está na Bíblia?', unlocked: bibleAttempts >= 1 },
-        { id: 'badge-mission', title: 'Missão Cumprida', desc: 'Teve uma Missão da Semana validada', unlocked: validatedMissions >= 1 },
-        { id: 'badge-perseverance', title: 'Perseverança Cristã', desc: 'Alcançou 50 ou mais pontos na caminhada', unlocked: totalPts >= 50 }
+        {
+          id: 'badge-step',
+          title: 'Primeiro Passo na Fé',
+          desc: 'Concluiu seu primeiro jogo catequético',
+          unlocked: attemptsCount >= 1
+        },
+        {
+          id: 'badge-prayer',
+          title: 'Fiel na Oração',
+          desc: 'Concluiu o desafio Complete a Oração',
+          unlocked: prayerAttempts >= 1
+        },
+        {
+          id: 'badge-bible',
+          title: 'Explorador da Bíblia',
+          desc: 'Concluiu o desafio Onde está na Bíblia?',
+          unlocked: bibleAttempts >= 1
+        },
+        {
+          id: 'badge-mission',
+          title: 'Missão Cumprida',
+          desc: 'Teve uma Missão da Semana validada',
+          unlocked: validatedMissions >= 1
+        },
+        {
+          id: 'badge-perseverance',
+          title: 'Perseverança Cristã',
+          desc: 'Alcançou 50 ou mais pontos na caminhada',
+          unlocked: totalPts >= 50
+        }
       ];
     }
 
@@ -1563,7 +1475,7 @@
           id,
           studentId: state.session.id,
           studentName: state.session.name,
-          turma: state.session.turma,
+          turma: normalizeTurmaName(state.session.turma),
           gameType,
           points: pts,
           durationSec,
@@ -1571,14 +1483,15 @@
           timestamp: Date.now()
         };
         state.vacationScores.push(entry);
-        await cloudSaveDoc('vacationScores', id, entry);
+        saveLocalState();
+        cloudSaveDoc('vacationScores', id, entry);
       } else {
         const id = `sc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         const entry = {
           id,
           studentId: state.session.id,
           studentName: state.session.name,
-          turma: state.session.turma,
+          turma: normalizeTurmaName(state.session.turma),
           gameType,
           points: pts,
           durationSec,
@@ -1590,7 +1503,8 @@
           timestamp: Date.now()
         };
         state.scores.push(entry);
-        await cloudSaveDoc('scores', id, entry);
+        saveLocalState();
+        cloudSaveDoc('scores', id, entry);
       }
 
       updateUserPointsHeader();
@@ -1728,7 +1642,7 @@
               <select id="man-rank-scope" onchange="updateManualRankingCurrentPreview()" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm font-bold">
                 <option value="weekly">Semanal (Semana ${getCurrentWeekNumber()})</option>
                 <option value="monthly">Mensal (${getCurrentMonthKey()})</option>
-                <option value="all" selected>Geral do Ano (${state.settings.catechesisYear})</option>
+                <option value="all" selected>Anual da Turma (${state.settings.catechesisYear})</option>
                 <option value="vacation">Ranking de Férias</option>
               </select>
             </div>
@@ -1803,6 +1717,7 @@
     // 8. CABEÇALHO, NAVEGAÇÃO E MODAIS
     // =========================================================================
     function handleLogoClick() {
+      stopActiveGameTimer();
       state.activeTab = 'home';
       renderCurrentTab();
       renderHeader();
@@ -1903,7 +1818,7 @@
         if (role === 'student') {
           tabs.push({ id: 'home', label: 'Início' });
           tabs.push({ id: 'games', label: 'Jogos' });
-          tabs.push({ id: 'rankings', label: 'Rankings' });
+          tabs.push({ id: 'rankings', label: 'Ranking da Turma' });
           tabs.push({ id: 'study', label: 'Conteúdos' });
         } else if (role === 'catechist') {
           tabs.push({ id: 'home', label: 'Painel' });
@@ -2208,6 +2123,8 @@
         role: 'student',
         isVacation: Boolean(isVacation)
       };
+      state.selectedHomeTurma = student.turma;
+      state.selectedRankingTurma = student.turma;
       state.activeTab = 'home';
       renderHeader();
       renderCurrentTab();
@@ -2418,6 +2335,8 @@
         role: 'student',
         isVacation: Boolean(isVacation)
       };
+      state.selectedHomeTurma = student.turma;
+      state.selectedRankingTurma = student.turma;
       state.activeTab = 'home';
 
       renderHeader();
@@ -2456,14 +2375,18 @@
       }
 
       closeAuthModal();
+      const catTurmas = Array.isArray(cat.turmas) ? cat.turmas.map(normalizeTurmaName) : [];
       state.session = {
         id: cat.id,
         name: cat.fullName || cat.name,
         firstName: cat.name,
-        turmas: Array.isArray(cat.turmas) ? cat.turmas.map(normalizeTurmaName) : [],
+        turmas: catTurmas,
         role: 'catechist',
         isVacation: false
       };
+      if (catTurmas.length > 0) {
+        state.selectedRankingTurma = catTurmas[0];
+      }
       state.activeTab = 'home';
       renderHeader();
       renderCurrentTab();
@@ -2592,6 +2515,9 @@
       }
     }
 
+    // -------------------------------------------------------------------------
+    // 10A. TELA INICIAL PÚBLICA + CALENDÁRIO LITÚRGICO + CONTEÚDOS + AVISOS
+    // -------------------------------------------------------------------------
     function renderLiturgicalBannerCard() {
       const lit = getActiveLiturgicalDisplay();
       return `
@@ -2699,8 +2625,13 @@
             ${statusNoticesHtml}
           </section>
 
+          <!-- Conteúdos de Estudo por Turma visíveis diretamente na tela inicial -->
           <div id="public-study-section"></div>
+
+          <!-- Mural de Avisos da Catequese -->
           <div id="public-notices-section"></div>
+
+          <!-- Resumo do Ranking por Turma na Tela Inicial -->
           <div id="public-ranking-section"></div>
         </div>
       `;
@@ -2837,10 +2768,15 @@
     }
 
     function selectHomeTurma(turmaName) {
-      state.selectedHomeTurma = normalizeTurmaName(turmaName);
+      const normalized = normalizeTurmaName(turmaName);
+      state.selectedHomeTurma = normalized;
+      state.selectedRankingTurma = normalized;
       renderCurrentTab();
     }
 
+    // -------------------------------------------------------------------------
+    // 10B. ÁREA DO CATEQUIZANDO + ROLETA + MISSÃO DA SEMANA + MEDALHAS
+    // -------------------------------------------------------------------------
     function renderStudentHome(container) {
       const user = state.session;
       const inVacation = isVacationSession();
@@ -2867,7 +2803,7 @@
                 <span class="text-xs font-extrabold uppercase text-amber-800">Modo Férias Ativo</span>
                 <h3 class="text-lg font-bold">Diversão com os Amigos!</h3>
                 <p class="text-xs sm:text-sm text-amber-900">
-                  Os pontos conquistados aqui entram no <strong>Ranking de Férias</strong> exclusivo para diversão, sem alterar o ranking regular.
+                  Os pontos conquistados aqui entram no <strong>Ranking de Férias da sua turma</strong> exclusivo para diversão, sem alterar o ranking regular.
                 </p>
               </div>
               <button type="button" onclick="switchTab('rankings')" class="px-4 py-2.5 rounded-xl btn-secondary-theme text-xs sm:text-sm font-extrabold shrink-0 cursor-pointer">
@@ -2887,7 +2823,7 @@
               <p class="text-xs sm:text-sm text-slate-600">
                 ${inVacation
                   ? 'Aproveite as férias para jogar e se divertir com sua turma!'
-                  : `Semana ${getCurrentWeekNumber()} • Complete os jogos semanais disponíveis (1 tentativa por jogo) e acompanhe seu ranking.`}
+                  : `Semana ${getCurrentWeekNumber()} • Complete os jogos semanais disponíveis (1 tentativa por jogo) e acompanhe o ranking da sua turma.`}
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-2.5 shrink-0">
@@ -2980,6 +2916,7 @@
             </section>
           ` : ''}
 
+          <!-- Conquistas e Medalhas -->
           <section class="app-card rounded-3xl p-4 sm:p-6 border border-slate-200 shadow-sm space-y-3">
             <div>
               <span class="text-[11px] font-extrabold uppercase text-indigo-700">Jornada de Conquistas</span>
@@ -2998,6 +2935,7 @@
             </div>
           </section>
 
+          <!-- Conteúdos da Turma do Catequizando -->
           <section class="app-card rounded-3xl p-4 sm:p-6 border border-slate-200 shadow-sm">
             <h3 class="text-lg sm:text-xl font-bold text-slate-900 mb-3">Meus Conteúdos • ${user.turma}</h3>
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -3086,6 +3024,7 @@
 
       let existing = getStudentRouletteTodayRecord(studentId, modeContext);
       const retryCount = existing ? Number(existing.retryCount || 0) : 0;
+
       const rollRetry = retryCount === 0 && Math.random() < 0.22;
 
       const extraDeg = 1440 + Math.floor(Math.random() * 360);
@@ -3178,6 +3117,41 @@
       }
     }
 
+    function getActiveStudentForSession() {
+      if (!state.session || state.session.role !== 'student') return null;
+      let student = state.students.find(s => s.id === state.session.id);
+      if (!student) {
+        student = state.students.find(
+          s => normalizeTextCompare(s.name) === normalizeTextCompare(state.session.name)
+        );
+      }
+      if (!student) {
+        student = {
+          id: state.session.id,
+          name: state.session.name,
+          dob: state.session.dob || '',
+          turma: normalizeTurmaName(state.session.turma),
+          status: 'Ativo',
+          seenQuizIds: [],
+          seenBibleIds: [],
+          seenCrosswordIds: [],
+          seenHangmanIds: [],
+          seenMemoryIds: [],
+          seenTrueFalseIds: [],
+          seenPrayerIds: []
+        };
+        state.students.push(student);
+      }
+      if (!Array.isArray(student.seenQuizIds)) student.seenQuizIds = [];
+      if (!Array.isArray(student.seenBibleIds)) student.seenBibleIds = [];
+      if (!Array.isArray(student.seenCrosswordIds)) student.seenCrosswordIds = [];
+      if (!Array.isArray(student.seenHangmanIds)) student.seenHangmanIds = [];
+      if (!Array.isArray(student.seenMemoryIds)) student.seenMemoryIds = [];
+      if (!Array.isArray(student.seenTrueFalseIds)) student.seenTrueFalseIds = [];
+      if (!Array.isArray(student.seenPrayerIds)) student.seenPrayerIds = [];
+      return student;
+    }
+
     function getWeeklyAttempt(studentId, gameKey, modeContext) {
       const cycleKey = state.settings.weekCycleKey || getMonday0001CycleInfo().cycleKey;
       const week = getCurrentWeekNumber();
@@ -3206,8 +3180,14 @@
         pointsEarned: Number(pointsEarned) || 0,
         timestamp: Date.now()
       };
-      state.gameAttempts.push(rec);
-      await cloudSaveDoc('gameAttempts', id, rec);
+      const existingIdx = state.gameAttempts.findIndex(a => a.id === id);
+      if (existingIdx >= 0) {
+        state.gameAttempts[existingIdx] = rec;
+      } else {
+        state.gameAttempts.push(rec);
+      }
+      saveLocalState();
+      cloudSaveDoc('gameAttempts', id, rec);
     }
 
     function pickNonRepeatingItems(student, seenField, bank, count) {
@@ -3228,12 +3208,44 @@
         ...selected.map(s => s.id)
       ];
 
+      saveLocalState();
       cloudSaveDoc('students', student.id, {
         id: student.id,
         [seenField]: student[seenField]
       });
 
       return selected;
+    }
+
+    function launchGameByKey(gameKey) {
+      if (!state.session || state.session.role !== 'student') {
+        showToast('Faça login como catequizando para jogar.', 'warning');
+        return;
+      }
+      if (!isGameEnabled(gameKey)) {
+        showToast('Este jogo está desativado no momento.', 'warning');
+        return;
+      }
+      const student = getActiveStudentForSession();
+      if (!student) {
+        showToast('Cadastro do catequizando não localizado.', 'error');
+        return;
+      }
+      const modeContext = isVacationSession() ? 'vacation' : 'regular';
+      const attempt = getWeeklyAttempt(student.id, gameKey, modeContext);
+      if (attempt) {
+        showToast(`Você já completou este jogo nesta semana (${attempt.pointsEarned} pts). Novos jogos liberam toda segunda-feira às 00:01!`, 'info', 4200);
+        renderStudentGames(document.getElementById('main-content'));
+        return;
+      }
+
+      if (gameKey === 'quiz') startQuizGame();
+      else if (gameKey === 'bible') startBibleGame();
+      else if (gameKey === 'crossword') startCrosswordGame();
+      else if (gameKey === 'hangman') startHangmanGame();
+      else if (gameKey === 'memory') startMemoryGame();
+      else if (gameKey === 'truefalse') startTrueFalseGame();
+      else if (gameKey === 'prayer') startPrayerCompleteGame();
     }
 
     function getQuizTimeLimitForTurma(turma) {
@@ -3260,19 +3272,20 @@
     }
 
     function renderStudentGames(container) {
+      if (!container) return;
       stopActiveGameTimer();
       const user = state.session;
-      const student = state.students.find(s => s.id === user.id);
+      const student = getActiveStudentForSession();
       const modeContext = isVacationSession() ? 'vacation' : 'regular';
 
       const allGamesMeta = [
-        { key: 'quiz', title: 'Quiz Semanal', desc: `10 perguntas • Tempo da turma: ${formatSeconds(getQuizTimeLimitForTurma(user.turma))}`, launchFn: 'startQuizGame()' },
-        { key: 'bible', title: 'Onde está na Bíblia?', desc: `10 referências (3 opções) • Tempo da turma: ${formatSeconds(getBibleTimeLimitForTurma(user.turma))}`, launchFn: 'startBibleGame()' },
-        { key: 'crossword', title: 'Cruzadinha Católica', desc: '10 palavras da fé com dicas bíblicas e catequéticas', launchFn: 'startCrosswordGame()' },
-        { key: 'hangman', title: 'Jogo da Forca', desc: '10 palavras misteriosas para descobrir letra por letra', launchFn: 'startHangmanGame()' },
-        { key: 'memory', title: 'Jogo da Memória', desc: '20 fichas (10 pares) com símbolos da nossa fé', launchFn: 'startMemoryGame()' },
-        { key: 'truefalse', title: 'Verdadeiro ou Mito da Fé', desc: '10 afirmações sobre sacramentos, liturgia e vida cristã', launchFn: 'startTrueFalseGame()' },
-        { key: 'prayer', title: 'Complete a Oração', desc: '10 trechos das orações católicas essenciais para completar', launchFn: 'startPrayerCompleteGame()' }
+        { key: 'quiz', title: 'Quiz Semanal', desc: `10 perguntas • Tempo da turma: ${formatSeconds(getQuizTimeLimitForTurma(user.turma))}` },
+        { key: 'bible', title: 'Onde está na Bíblia?', desc: `10 referências (3 opções) • Tempo da turma: ${formatSeconds(getBibleTimeLimitForTurma(user.turma))}` },
+        { key: 'crossword', title: 'Cruzadinha Católica', desc: '10 palavras da fé com dicas bíblicas e catequéticas' },
+        { key: 'hangman', title: 'Jogo da Forca', desc: '10 palavras misteriosas para descobrir letra por letra' },
+        { key: 'memory', title: 'Jogo da Memória', desc: '20 fichas (10 pares) com símbolos da nossa fé' },
+        { key: 'truefalse', title: 'Verdadeiro ou Mito da Fé', desc: '10 afirmações sobre sacramentos, liturgia e vida cristã' },
+        { key: 'prayer', title: 'Complete a Oração', desc: '10 trechos das orações católicas essenciais para completar' }
       ];
 
       const visibleGames = allGamesMeta.filter(g => isGameEnabled(g.key));
@@ -3316,10 +3329,10 @@
                       <p class="text-xs sm:text-sm text-slate-600">${g.desc}</p>
                     </div>
 
-                    <button type="button" ${used ? 'disabled' : `onclick="${g.launchFn}"`}
+                    <button type="button" onclick="launchGameByKey('${g.key}')"
                       class="w-full py-3 rounded-2xl text-sm font-extrabold transition ${
                         used
-                          ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                          ? 'bg-slate-200 text-slate-600 hover:bg-slate-300 cursor-pointer'
                           : 'btn-primary-theme shadow-md cursor-pointer'
                       }">
                       ${used ? 'Tentativa Semanal Utilizada' : 'Iniciar Jogo'}
@@ -3345,9 +3358,10 @@
       return arena;
     }
 
+    // --- JOGO 1: QUIZ SEMANAL ---
     function startQuizGame() {
       if (!isGameEnabled('quiz')) return;
-      const student = state.students.find(s => s.id === state.session.id);
+      const student = getActiveStudentForSession();
       if (!student) return;
       const arena = showGameArena();
       if (!arena) return;
@@ -3420,9 +3434,10 @@
       }, 1000);
     }
 
+    // --- JOGO 2: ONDE ESTÁ NA BÍBLIA? ---
     function startBibleGame() {
       if (!isGameEnabled('bible')) return;
-      const student = state.students.find(s => s.id === state.session.id);
+      const student = getActiveStudentForSession();
       if (!student) return;
       const arena = showGameArena();
       if (!arena) return;
@@ -3491,9 +3506,10 @@
       }, 1000);
     }
 
+    // --- JOGO 3: CRUZADINHA CATÓLICA ---
     function startCrosswordGame() {
       if (!isGameEnabled('crossword')) return;
-      const student = state.students.find(s => s.id === state.session.id);
+      const student = getActiveStudentForSession();
       if (!student) return;
       const arena = showGameArena();
       if (!arena) return;
@@ -3542,9 +3558,10 @@
       };
     }
 
+    // --- JOGO 4: JOGO DA FORCA ---
     function startHangmanGame() {
       if (!isGameEnabled('hangman')) return;
-      const student = state.students.find(s => s.id === state.session.id);
+      const student = getActiveStudentForSession();
       if (!student) return;
       const arena = showGameArena();
       if (!arena) return;
@@ -3625,9 +3642,10 @@
       renderWordStep();
     }
 
+    // --- JOGO 5: JOGO DA MEMÓRIA ---
     function startMemoryGame() {
       if (!isGameEnabled('memory')) return;
-      const student = state.students.find(s => s.id === state.session.id);
+      const student = getActiveStudentForSession();
       if (!student) return;
       const arena = showGameArena();
       if (!arena) return;
@@ -3720,9 +3738,10 @@
       renderBoard();
     }
 
+    // --- JOGO 6: VERDADEIRO OU MITO DA FÉ ---
     function startTrueFalseGame() {
       if (!isGameEnabled('truefalse')) return;
-      const student = state.students.find(s => s.id === state.session.id);
+      const student = getActiveStudentForSession();
       if (!student) return;
       const arena = showGameArena();
       if (!arena) return;
@@ -3802,9 +3821,10 @@
       renderStep();
     }
 
+    // --- JOGO 7: COMPLETE A ORAÇÃO ---
     function startPrayerCompleteGame() {
       if (!isGameEnabled('prayer')) return;
-      const student = state.students.find(s => s.id === state.session.id);
+      const student = getActiveStudentForSession();
       if (!student) return;
       const arena = showGameArena();
       if (!arena) return;
@@ -3869,27 +3889,40 @@
     }
 
     // =========================================================================
-    // 12. RANKINGS, AJUSTE MANUAL, WHATSAPP E RELATÓRIOS EM PDF
+    // 12. RANKINGS POR TURMA, AJUSTE MANUAL, WHATSAPP E RELATÓRIOS EM PDF
     // =========================================================================
+    function selectRankingTurma(turmaName) {
+      state.selectedRankingTurma = normalizeTurmaName(turmaName);
+      renderCurrentTab();
+    }
+
     function renderRankingsView(container, options = {}) {
       if (!container) return;
       const compact = Boolean(options.compact);
       const canManuallyAdjust = Boolean(state.session && (state.session.role === 'admin' || state.session.role === 'dev'));
-      const activeStudents = state.students.filter(s => s.status !== 'Desistente');
 
-      const weeklyRows = activeStudents
+      if (state.session && state.session.role === 'student' && !state.selectedRankingTurma) {
+        state.selectedRankingTurma = normalizeTurmaName(state.session.turma);
+      }
+      const selectedTurma = normalizeTurmaName(state.selectedRankingTurma || state.selectedHomeTurma || 'Pré-Eucaristia');
+
+      const turmaStudents = state.students.filter(
+        s => s.status !== 'Desistente' && normalizeTurmaName(s.turma) === selectedTurma
+      );
+
+      const weeklyRows = turmaStudents
         .map(s => ({ ...s, pts: getStudentTotalPoints(s.id, 'weekly') }))
         .sort((a, b) => b.pts - a.pts);
 
-      const monthlyRows = activeStudents
+      const monthlyRows = turmaStudents
         .map(s => ({ ...s, pts: getStudentTotalPoints(s.id, 'monthly') }))
         .sort((a, b) => b.pts - a.pts);
 
-      const generalRows = activeStudents
+      const generalRows = turmaStudents
         .map(s => ({ ...s, pts: getStudentTotalPoints(s.id, 'all') }))
         .sort((a, b) => b.pts - a.pts);
 
-      const vacationRows = activeStudents
+      const vacationRows = turmaStudents
         .map(s => ({ ...s, pts: getStudentVacationPoints(s.id) }))
         .sort((a, b) => b.pts - a.pts);
 
@@ -3930,8 +3963,8 @@
         <section class="app-card rounded-3xl p-4 sm:p-6 border border-slate-200 shadow-sm space-y-5 w-full max-w-full min-w-0">
           <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             <div>
-              <span class="text-xs font-extrabold uppercase text-amber-700">Ano Catequético ${state.settings.catechesisYear}</span>
-              <h3 class="text-xl sm:text-2xl font-bold text-slate-900">Rankings da Catequese</h3>
+              <span class="text-xs font-extrabold uppercase text-amber-700">Ano Catequético ${state.settings.catechesisYear} • Classificação por Turma</span>
+              <h3 class="text-xl sm:text-2xl font-bold text-slate-900">Ranking • ${selectedTurma}</h3>
             </div>
             <div class="flex flex-wrap items-center gap-2 self-start sm:self-auto">
               ${canManuallyAdjust ? `
@@ -3947,25 +3980,38 @@
             </div>
           </div>
 
+          <div class="flex items-center gap-2 overflow-x-auto pb-2 border-b border-slate-100">
+            ${TURMAS.map(t => {
+              const isSel = t === selectedTurma;
+              return `
+                <button type="button" onclick="selectRankingTurma('${t}')" class="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold transition cursor-pointer shrink-0 ${
+                  isSel ? 'btn-primary-theme shadow-xs' : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                }">
+                  ${t}
+                </button>
+              `;
+            }).join('')}
+          </div>
+
           <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
             <div class="p-4 rounded-2xl border border-slate-200 bg-white space-y-2.5">
-              <h4 class="font-bold text-slate-900">Ranking Semanal (Semana ${getCurrentWeekNumber()})</h4>
-              ${renderList(weeklyRows, 'Nenhuma pontuação semanal registrada ainda.')}
+              <h4 class="font-bold text-slate-900">Ranking Semanal • ${selectedTurma} (Semana ${getCurrentWeekNumber()})</h4>
+              ${renderList(weeklyRows, `Nenhuma pontuação semanal na turma ${selectedTurma} ainda.`)}
             </div>
 
             <div class="p-4 rounded-2xl border border-slate-200 bg-white space-y-2.5">
-              <h4 class="font-bold text-slate-900">Ranking Mensal</h4>
-              ${renderList(monthlyRows, 'Nenhuma pontuação mensal registrada ainda.')}
+              <h4 class="font-bold text-slate-900">Ranking Mensal • ${selectedTurma}</h4>
+              ${renderList(monthlyRows, `Nenhuma pontuação mensal na turma ${selectedTurma} ainda.`)}
             </div>
 
             <div class="p-4 rounded-2xl border border-slate-200 bg-white space-y-2.5">
-              <h4 class="font-bold text-slate-900">Ranking Geral do Ano (${state.settings.catechesisYear})</h4>
-              ${renderList(generalRows, 'Nenhuma pontuação geral registrada ainda.')}
+              <h4 class="font-bold text-slate-900">Ranking Anual (${state.settings.catechesisYear}) • ${selectedTurma}</h4>
+              ${renderList(generalRows, `Nenhuma pontuação anual na turma ${selectedTurma} ainda.`)}
             </div>
 
             <div class="p-4 rounded-2xl border border-amber-300 bg-amber-50/40 space-y-2.5">
-              <h4 class="font-bold text-amber-950">Ranking de Férias (Diversão)</h4>
-              ${renderList(vacationRows, 'Nenhuma pontuação no Modo Férias ainda.')}
+              <h4 class="font-bold text-amber-950">Ranking de Férias • ${selectedTurma}</h4>
+              ${renderList(vacationRows, `Nenhuma pontuação de férias na turma ${selectedTurma} ainda.`)}
             </div>
           </div>
         </section>
@@ -3978,7 +4024,7 @@
           <section class="app-card rounded-3xl p-4 sm:p-6 border border-slate-200 shadow-sm space-y-3">
             <h3 class="text-lg sm:text-xl font-bold text-slate-900">Relatórios em PDF</h3>
             <p class="text-xs sm:text-sm text-slate-600">
-              Gere relatórios impressos/PDF com os rankings e participações dos catequizandos.
+              Gere relatórios impressos/PDF com os rankings da turma selecionada abaixo.
             </p>
             <div class="flex flex-wrap gap-2.5">
               <button type="button" onclick="printPdfReport('weekly')" class="px-4 py-2.5 rounded-xl btn-primary-theme text-xs sm:text-sm font-bold cursor-pointer">
@@ -4002,10 +4048,11 @@
       const area = document.getElementById('print-report-area');
       if (!area) return;
 
+      const selectedTurma = normalizeTurmaName(state.selectedRankingTurma || state.selectedHomeTurma || 'Pré-Eucaristia');
       const labelMap = {
-        weekly: `Relatório Semanal • Semana ${getCurrentWeekNumber()}`,
-        monthly: `Relatório Mensal • ${getCurrentMonthKey()}`,
-        annual: `Relatório Anual • Ano Catequético ${state.settings.catechesisYear}`
+        weekly: `Relatório Semanal • ${selectedTurma} • Semana ${getCurrentWeekNumber()}`,
+        monthly: `Relatório Mensal • ${selectedTurma} • ${getCurrentMonthKey()}`,
+        annual: `Relatório Anual • ${selectedTurma} • Ano Catequético ${state.settings.catechesisYear}`
       };
 
       const filterMap = {
@@ -4014,8 +4061,8 @@
         annual: 'all'
       };
 
-      const activeStudents = state.students
-        .filter(s => s.status !== 'Desistente')
+      const turmaStudents = state.students
+        .filter(s => s.status !== 'Desistente' && normalizeTurmaName(s.turma) === selectedTurma)
         .map(s => ({ ...s, pts: getStudentTotalPoints(s.id, filterMap[period] || 'all') }))
         .sort((a, b) => b.pts - a.pts);
 
@@ -4032,7 +4079,7 @@
             </tr>
           </thead>
           <tbody>
-            ${activeStudents.map((s, i) => `
+            ${turmaStudents.map((s, i) => `
               <tr>
                 <td style="padding:8px;border:1px solid #cbd5e1;">${i + 1}º</td>
                 <td style="padding:8px;border:1px solid #cbd5e1;">${s.name}</td>
@@ -4518,6 +4565,9 @@
       renderCurrentTab();
     }
 
+    // -------------------------------------------------------------------------
+    // MISSÕES DA SEMANA (CRIAÇÃO E VALIDAÇÃO PELO CATEQUISTA / ADMIN)
+    // -------------------------------------------------------------------------
     function renderMissionsManagementTab(container, opts = {}) {
       const allowedTurmas = (opts.allowedTurmas && opts.allowedTurmas.length ? opts.allowedTurmas : TURMAS).map(normalizeTurmaName);
       const pendingSubs = (state.missionSubmissions || []).filter(
@@ -4643,106 +4693,44 @@
       renderCurrentTab();
     }
 
+    // -------------------------------------------------------------------------
+    // ABA DE ACESSO REGULAR, MODO FÉRIAS, BÔNUS DIÁRIO, ROLETA E ANO LITÚRGICO
+    // -------------------------------------------------------------------------
     function renderAccessAndVacationTab(container) {
       const s = state.settings;
       const autoLit = calculateExactLiturgicalInfo(new Date());
 
       container.innerHTML = `
         <div class="space-y-5 w-full max-w-full min-w-0">
-          <form onsubmit="handleSaveAccessSettings(event)" class="app-card rounded-3xl p-5 sm:p-6 border border-slate-200 shadow-sm space-y-6">
-            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-slate-100">
-              <div>
-                <h3 class="text-xl font-bold text-slate-900">Controle de Acesso, Modo Férias, Roleta, Bônus & Liturgia</h3>
-                <p class="text-xs sm:text-sm text-slate-600">Configure janelas de data/hora, bloqueios, roleta diária, bônus de login e calendário litúrgico.</p>
-              </div>
-              <button type="submit" class="px-5 py-2.5 rounded-xl btn-primary-theme text-xs sm:text-sm font-extrabold shadow-sm cursor-pointer self-start sm:self-auto">
-                Salvar Configurações
-              </button>
-            </div>
-
-            <div class="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
-              <h4 class="font-bold text-slate-900">1. Acesso Regular dos Catequizandos</h4>
-              <label class="inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-slate-800 cursor-pointer">
-                <input id="cfg-reg-blocked" type="checkbox" ${s.regularAccessBlocked ? 'checked' : ''} class="rounded" />
-                <span>Bloquear totalmente o Acesso Regular</span>
-              </label>
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label class="block text-xs font-bold text-slate-700 mb-1">Data/Hora de Início (opcional)</label>
-                  <input id="cfg-reg-start" type="datetime-local" value="${s.regularStartDateTime || ''}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white" />
-                </div>
-                <div>
-                  <label class="block text-xs font-bold text-slate-700 mb-1">Data/Hora de Encerramento (opcional)</label>
-                  <input id="cfg-reg-end" type="datetime-local" value="${s.regularEndDateTime || ''}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white" />
-                </div>
-              </div>
-            </div>
-
-            <div class="p-4 rounded-2xl bg-amber-50/50 border border-amber-200 space-y-3">
-              <h4 class="font-bold text-amber-950">2. Modo Férias (Diversão com os Amigos)</h4>
-              <div class="flex flex-wrap gap-5">
-                <label class="inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-slate-800 cursor-pointer">
-                  <input id="cfg-vac-active" type="checkbox" ${s.vacationModeActive ? 'checked' : ''} class="rounded" />
-                  <span>Ativar Modo Férias</span>
-                </label>
-                <label class="inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-slate-800 cursor-pointer">
-                  <input id="cfg-vac-blocked" type="checkbox" ${s.vacationBlocked ? 'checked' : ''} class="rounded" />
-                  <span>Bloquear acesso ao Modo Férias</span>
-                </label>
-              </div>
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label class="block text-xs font-bold text-slate-700 mb-1">Início do Modo Férias (opcional)</label>
-                  <input id="cfg-vac-start" type="datetime-local" value="${s.vacationStartDateTime || ''}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white" />
-                </div>
-                <div>
-                  <label class="block text-xs font-bold text-slate-700 mb-1">Término do Modo Férias (opcional)</label>
-                  <input id="cfg-vac-end" type="datetime-local" value="${s.vacationEndDateTime || ''}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white" />
-                </div>
-              </div>
-            </div>
-
-            <div class="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
-              <h4 class="font-bold text-slate-900">3. Roleta Diária e Bônus Diário de Login</h4>
-              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <label class="inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-slate-800 cursor-pointer">
-                  <input id="cfg-roulette-reg" type="checkbox" ${s.showRouletteInRegular !== false ? 'checked' : ''} class="rounded" />
-                  <span>Roleta visível no Modo Regular</span>
-                </label>
-                <label class="inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-slate-800 cursor-pointer">
-                  <input id="cfg-roulette-vac" type="checkbox" ${s.showRouletteInVacation !== false ? 'checked' : ''} class="rounded" />
-                  <span>Roleta visível no Modo Férias</span>
-                </label>
-                <label class="inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-slate-800 cursor-pointer">
-                  <input id="cfg-daily-login-bonus" type="checkbox" ${s.dailyLoginBonusEnabled === true ? 'checked' : ''} class="rounded" />
-                  <span>Bônus diário por login (até 20 pts/sem)</span>
-                </label>
-              </div>
-            </div>
-
-            <div class="p-4 rounded-2xl bg-indigo-50/40 border border-indigo-200 space-y-3">
+          <form onsubmit="handleSaveAccessSettings(event)" class="space-y-5">
+            <!-- Calendário Litúrgico -->
+            <section class="app-card rounded-3xl p-5 border border-slate-200 shadow-sm space-y-4">
               <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <h4 class="font-bold text-slate-900">4. Calendário Litúrgico & Ano Litúrgico (A, B, C)</h4>
-                <span class="text-xs font-bold text-indigo-800">
-                  Automático hoje: <strong>${autoLit.seasonName} • ${autoLit.yearLetter}</strong> (Cor: ${autoLit.colorName})
-                </span>
+                <div>
+                  <span class="text-xs font-extrabold uppercase text-purple-700">Liturgia da Igreja</span>
+                  <h3 class="text-lg font-bold text-slate-900">Calendário Litúrgico e Ano Litúrgico</h3>
+                  <p class="text-xs text-slate-600">
+                    Cálculo automático hoje: <strong>${autoLit.seasonName} • ${autoLit.yearLetter}</strong> (${autoLit.evangelist}).
+                  </p>
+                </div>
+                <label class="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-purple-50 border border-purple-200 text-xs font-extrabold text-purple-900 cursor-pointer">
+                  <input id="cfg-lit-override" type="checkbox" ${s.liturgicalOverrideEnabled ? 'checked' : ''} />
+                  <span>Usar ajuste manual</span>
+                </label>
               </div>
-              <label class="inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-slate-800 cursor-pointer">
-                <input id="cfg-lit-override" type="checkbox" ${s.liturgicalOverrideEnabled ? 'checked' : ''} class="rounded" />
-                <span>Substituir calendário automático por ajuste manual</span>
-              </label>
+
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label class="block text-xs font-bold text-slate-700 mb-1">Tempo Litúrgico</label>
-                  <select id="cfg-lit-season" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white font-bold">
-                    ${['Tempo do Advento', 'Tempo do Natal', 'Tempo Comum (1ª Parte)', 'Tempo da Quaresma', 'Tríduo Pascal / Semana Santa', 'Tempo Pascal', 'Tempo Comum (2ª Parte)'].map(opt => `
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Tempo Litúrgico Manual</label>
+                  <select id="cfg-lit-season" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white">
+                    ${['Tempo do Advento', 'Tempo do Natal', 'Tempo Comum', 'Tempo da Quaresma', 'Tríduo Pascal / Semana Santa', 'Tempo Pascal'].map(opt => `
                       <option value="${opt}" ${(s.liturgicalManualSeason || autoLit.seasonName) === opt ? 'selected' : ''}>${opt}</option>
                     `).join('')}
                   </select>
                 </div>
                 <div>
-                  <label class="block text-xs font-bold text-slate-700 mb-1">Ano Litúrgico</label>
-                  <select id="cfg-lit-year" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white font-bold">
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Ano Litúrgico (Ciclo Dominical)</label>
+                  <select id="cfg-lit-year" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white">
                     ${['Ano A', 'Ano B', 'Ano C'].map(yr => `
                       <option value="${yr}" ${(s.liturgicalManualYear || autoLit.yearLetter) === yr ? 'selected' : ''}>${yr}</option>
                     `).join('')}
@@ -4750,14 +4738,93 @@
                 </div>
                 <div>
                   <label class="block text-xs font-bold text-slate-700 mb-1">Cor Litúrgica</label>
-                  <select id="cfg-lit-color" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white font-bold">
+                  <select id="cfg-lit-color" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white">
                     ${['Roxa', 'Branca', 'Verde', 'Vermelha'].map(col => `
                       <option value="${col}" ${(s.liturgicalManualColor || autoLit.colorName) === col ? 'selected' : ''}>${col}</option>
                     `).join('')}
                   </select>
                 </div>
               </div>
-            </div>
+            </section>
+
+            <!-- Acesso Regular -->
+            <section class="app-card rounded-3xl p-5 border border-slate-200 shadow-sm space-y-4">
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 class="text-lg font-bold text-slate-900">Controle de Acesso Regular</h3>
+                  <p class="text-xs text-slate-600">Bloqueie imediatamente ou agende início/fim automático do acesso regular.</p>
+                </div>
+                <label class="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-rose-50 border border-rose-200 text-xs font-extrabold text-rose-800 cursor-pointer">
+                  <input id="cfg-reg-blocked" type="checkbox" ${s.regularAccessBlocked ? 'checked' : ''} />
+                  <span>Bloquear Acesso Regular Agora</span>
+                </label>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Data/Hora de Início Automático (Regular)</label>
+                  <input id="cfg-reg-start" type="datetime-local" value="${s.regularStartDateTime || ''}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Data/Hora de Término Automático (Regular)</label>
+                  <input id="cfg-reg-end" type="datetime-local" value="${s.regularEndDateTime || ''}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+                </div>
+              </div>
+
+              <div class="pt-2 flex flex-col sm:flex-row sm:items-center gap-3 flex-wrap">
+                <label class="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold text-slate-800 cursor-pointer">
+                  <input id="cfg-roulette-reg" type="checkbox" ${s.showRouletteInRegular !== false ? 'checked' : ''} />
+                  <span>Exibir Roleta Diária no Acesso Regular</span>
+                </label>
+
+                <label class="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-50 border border-amber-300 text-xs font-extrabold text-amber-950 cursor-pointer">
+                  <input id="cfg-daily-bonus" type="checkbox" ${s.dailyLoginBonusEnabled === true ? 'checked' : ''} />
+                  <span>Ativar Bônus Diário por Login (até 20 pts/semana)</span>
+                </label>
+              </div>
+            </section>
+
+            <!-- Modo Férias -->
+            <section class="app-card rounded-3xl p-5 border-2 border-amber-300 shadow-sm space-y-4">
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 flex-wrap">
+                <div>
+                  <span class="text-xs font-extrabold uppercase text-amber-700">Ranking Separado de Diversão</span>
+                  <h3 class="text-lg font-bold text-slate-900">Configuração do Modo Férias</h3>
+                </div>
+                <div class="flex flex-wrap gap-2">
+                  <label class="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-50 border border-amber-300 text-xs font-extrabold text-amber-900 cursor-pointer">
+                    <input id="cfg-vac-active" type="checkbox" ${s.vacationModeActive ? 'checked' : ''} />
+                    <span>Ativar Modo Férias</span>
+                  </label>
+                  <label class="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-rose-50 border border-rose-200 text-xs font-extrabold text-rose-800 cursor-pointer">
+                    <input id="cfg-vac-blocked" type="checkbox" ${s.vacationBlocked ? 'checked' : ''} />
+                    <span>Bloquear Modo Férias</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Data/Hora de Início Automático (Férias)</label>
+                  <input id="cfg-vac-start" type="datetime-local" value="${s.vacationStartDateTime || ''}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Data/Hora de Término Automático (Férias)</label>
+                  <input id="cfg-vac-end" type="datetime-local" value="${s.vacationEndDateTime || ''}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+                </div>
+              </div>
+
+              <div class="pt-2">
+                <label class="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold text-slate-800 cursor-pointer">
+                  <input id="cfg-roulette-vac" type="checkbox" ${s.showRouletteInVacation !== false ? 'checked' : ''} />
+                  <span>Exibir Roleta Diária no Modo Férias</span>
+                </label>
+              </div>
+            </section>
+
+            <button type="submit" class="w-full sm:w-auto px-6 py-3.5 rounded-2xl btn-primary-theme font-extrabold text-sm shadow-md cursor-pointer">
+              Salvar Configurações de Acesso e Liturgia
+            </button>
           </form>
         </div>
       `;
@@ -4765,149 +4832,199 @@
 
     async function handleSaveAccessSettings(event) {
       event.preventDefault();
-      state.settings.regularAccessBlocked = Boolean(document.getElementById('cfg-reg-blocked')?.checked);
-      state.settings.regularStartDateTime = document.getElementById('cfg-reg-start')?.value || '';
-      state.settings.regularEndDateTime = document.getElementById('cfg-reg-end')?.value || '';
-
-      state.settings.vacationModeActive = Boolean(document.getElementById('cfg-vac-active')?.checked);
-      state.settings.vacationBlocked = Boolean(document.getElementById('cfg-vac-blocked')?.checked);
-      state.settings.vacationStartDateTime = document.getElementById('cfg-vac-start')?.value || '';
-      state.settings.vacationEndDateTime = document.getElementById('cfg-vac-end')?.value || '';
-
-      state.settings.showRouletteInRegular = Boolean(document.getElementById('cfg-roulette-reg')?.checked);
-      state.settings.showRouletteInVacation = Boolean(document.getElementById('cfg-roulette-vac')?.checked);
-      state.settings.dailyLoginBonusEnabled = Boolean(document.getElementById('cfg-daily-login-bonus')?.checked);
-
       state.settings.liturgicalOverrideEnabled = Boolean(document.getElementById('cfg-lit-override')?.checked);
       state.settings.liturgicalManualSeason = document.getElementById('cfg-lit-season')?.value || 'Tempo do Advento';
       state.settings.liturgicalManualYear = document.getElementById('cfg-lit-year')?.value || 'Ano B';
       state.settings.liturgicalManualColor = document.getElementById('cfg-lit-color')?.value || 'Roxa';
 
+      state.settings.regularAccessBlocked = Boolean(document.getElementById('cfg-reg-blocked')?.checked);
+      state.settings.regularStartDateTime = document.getElementById('cfg-reg-start')?.value || '';
+      state.settings.regularEndDateTime = document.getElementById('cfg-reg-end')?.value || '';
+      state.settings.showRouletteInRegular = Boolean(document.getElementById('cfg-roulette-reg')?.checked);
+      state.settings.dailyLoginBonusEnabled = Boolean(document.getElementById('cfg-daily-bonus')?.checked);
+
+      state.settings.vacationModeActive = Boolean(document.getElementById('cfg-vac-active')?.checked);
+      state.settings.vacationBlocked = Boolean(document.getElementById('cfg-vac-blocked')?.checked);
+      state.settings.vacationStartDateTime = document.getElementById('cfg-vac-start')?.value || '';
+      state.settings.vacationEndDateTime = document.getElementById('cfg-vac-end')?.value || '';
+      state.settings.showRouletteInVacation = Boolean(document.getElementById('cfg-roulette-vac')?.checked);
+
+      saveLocalState();
       await cloudSaveDoc('appMeta', 'settings', state.settings);
       renderHeader();
+      showToast('Configurações de acesso e liturgia atualizadas com sucesso!', 'success');
       renderCurrentTab();
-      showToast('Configurações de acesso e calendário litúrgico salvas!', 'success');
     }
 
     function openNewCatechesisYearModal() {
       const nextYear = Number(state.settings.catechesisYear || new Date().getFullYear()) + 1;
       openModal(`
         <div class="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
-          <h3 class="text-lg font-bold text-slate-900">Iniciar Novo Ano Catequético (${nextYear})</h3>
+          <h3 class="text-lg font-bold text-slate-900">Iniciar Novo Ano Catequético</h3>
           <button type="button" onclick="closeModal()" class="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 font-bold cursor-pointer">✕</button>
         </div>
-        <div class="mt-4 space-y-4 text-xs sm:text-sm text-slate-700">
-          <p>Ao confirmar o novo ano catequético <strong>${nextYear}</strong>:</p>
-          <ul class="list-disc pl-5 space-y-1">
-            <li>Os catequizandos de <strong>Pré-Eucaristia</strong> avançam para <strong>Primeira Eucaristia</strong>.</li>
-            <li>Os catequizandos de <strong>Primeira Eucaristia</strong> avançam para <strong>Crisma</strong>.</li>
-            <li>Os catequizandos de <strong>Eucaristia Especial</strong> avançam para <strong>Crisma Especial</strong>.</li>
-            <li>As pontuações do ano anterior são zeradas para o novo ciclo anual.</li>
-          </ul>
-          <div class="flex justify-end gap-2 pt-2">
-            <button type="button" onclick="closeModal()" class="px-4 py-2.5 rounded-xl bg-slate-100 font-bold cursor-pointer">Cancelar</button>
-            <button type="button" onclick="confirmAdvanceCatechesisYear(${nextYear})" class="px-5 py-2.5 rounded-xl btn-secondary-theme font-extrabold cursor-pointer">
-              Confirmar Novo Ano ${nextYear}
+        <div class="mt-4 space-y-3 text-xs sm:text-sm text-slate-700">
+          <p>
+            Esta ação reinicia os <strong>rankings (semanal, mensal, geral e férias)</strong>, as tentativas semanais, bônus diários e giros da roleta, avançando o ano catequético para <strong>${nextYear}</strong> (Semana 1) e mantendo os cadastros de catequizandos e catequistas.
+          </p>
+          <form onsubmit="handleConfirmNewYear(event)" class="space-y-3 pt-2">
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">Novo Ano Catequético</label>
+              <input id="new-cat-year-input" type="number" value="${nextYear}" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-bold" />
+            </div>
+            <button type="submit" class="w-full py-3 rounded-xl bg-rose-700 hover:bg-rose-800 text-white font-extrabold text-sm cursor-pointer">
+              Confirmar Reinício para Novo Ano
             </button>
-          </div>
+          </form>
         </div>
       `);
     }
 
-    async function confirmAdvanceCatechesisYear(nextYear) {
-      const promoMap = {
-        'Pré-Eucaristia': 'Primeira Eucaristia',
-        'Primeira Eucaristia': 'Crisma',
-        'Eucaristia Especial': 'Crisma Especial'
-      };
+    async function handleConfirmNewYear(event) {
+      event.preventDefault();
+      const yr = Number(document.getElementById('new-cat-year-input')?.value || new Date().getFullYear() + 1);
+      const cycleInfo = getMonday0001CycleInfo(new Date());
 
-      for (const s of state.students) {
-        const curT = normalizeTurmaName(s.turma);
-        if (promoMap[curT]) {
-          s.turma = promoMap[curT];
-          await cloudSaveDoc('students', s.id, { id: s.id, turma: s.turma });
+      if (firebaseReady && db) {
+        const colsToClear = ['scores', 'vacationScores', 'gameAttempts', 'rouletteSpins', 'dailyLoginBonuses', 'missionSubmissions', 'rankingAdjustments'];
+        for (const colName of colsToClear) {
+          for (const item of state[colName] || []) {
+            if (item && item.id) {
+              await cloudDeleteDoc(colName, item.id);
+            }
+          }
         }
       }
 
-      for (const sc of state.scores) {
-        await cloudDeleteDoc('scores', sc.id);
-      }
+      state.settings.catechesisYear = yr;
+      state.settings.currentWeek = 1;
+      state.settings.weekCycleKey = cycleInfo.cycleKey;
+      state.settings.lastAutoRefreshCycle = cycleInfo.cycleKey;
+
       state.scores = [];
+      state.vacationScores = [];
       state.gameAttempts = [];
       state.rouletteSpins = [];
       state.dailyLoginBonuses = [];
-      state.settings.catechesisYear = nextYear;
-      state.settings.currentWeek = 1;
-      await cloudSaveDoc('appMeta', 'settings', state.settings);
+      state.missionSubmissions = [];
+      state.rankingAdjustments = [];
 
+      saveLocalState();
+      await cloudSaveDoc('appMeta', 'settings', state.settings);
       closeModal();
       renderHeader();
       renderCurrentTab();
-      showToast(`Ano Catequético ${nextYear} iniciado com promoção automática de turmas!`, 'success', 4500);
+      showToast(`Novo Ano Catequético ${yr} iniciado com sucesso! Rankings zerados.`, 'success', 4500);
     }
 
+    // =========================================================================
+    // 14. ÁREA DO DESENVOLVEDOR (JOGOS, ADMINS, JSON/FIREBASE, APARÊNCIA)
+    // =========================================================================
     function renderDevHome(container) {
+      const enabledCount = GAME_DEFINITIONS.filter(g => isGameEnabled(g.key)).length;
+      const adminCount = (state.administrators || []).filter(a => a.active !== false).length;
+
       container.innerHTML = `
         <div class="space-y-5 w-full max-w-full min-w-0">
-          ${renderLiturgicalBannerCard()}
           <section class="app-card rounded-3xl p-5 sm:p-6 border border-slate-200 shadow-sm space-y-4">
-            <span class="text-xs font-extrabold uppercase text-slate-600">Console do Desenvolvedor</span>
-            <h2 class="text-xl sm:text-2xl font-bold text-slate-900">Controle Completo do Aplicativo</h2>
-            <p class="text-xs sm:text-sm text-slate-600">
-              Gerencie quais dos 7 jogos estão ativos, cadastre administradores, ajuste o ranking manualmente, configure o Firebase e personalize a aparência.
-            </p>
-            <div class="flex flex-wrap gap-2.5">
-              <button type="button" onclick="switchTab('games_cfg')" class="px-4 py-2.5 rounded-xl btn-primary-theme text-xs sm:text-sm font-bold cursor-pointer">
-                Ativar/Desativar Jogos
-              </button>
-              <button type="button" onclick="switchTab('admins')" class="px-4 py-2.5 rounded-xl btn-accent-theme text-xs sm:text-sm font-bold cursor-pointer">
-                Cadastrar Administradores
-              </button>
-              <button type="button" onclick="openManualRankingModal()" class="px-4 py-2.5 rounded-xl btn-secondary-theme text-xs sm:text-sm font-bold cursor-pointer">
-                Alterar Ranking Manualmente
-              </button>
-              <button type="button" onclick="switchTab('data')" class="px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs sm:text-sm font-bold cursor-pointer">
-                JSON & Firebase
-              </button>
-              <button type="button" onclick="switchTab('appearance')" class="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs sm:text-sm font-bold cursor-pointer">
-                Aparência & Cores
-              </button>
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <span class="text-xs font-extrabold uppercase text-slate-500">Área do Desenvolvedor</span>
+                <h2 class="text-xl sm:text-2xl font-bold text-slate-900">Painel de Controle Técnico</h2>
+                <p class="text-xs sm:text-sm text-slate-600">
+                  Semana atual: <strong>${getCurrentWeekNumber()}</strong> • Ciclo automático: <strong>${state.settings.weekCycleKey}</strong> • Jogos ativos: <strong>${enabledCount}/${GAME_DEFINITIONS.length}</strong> • Admins ativos: <strong>${adminCount}</strong>
+                </p>
+              </div>
+              <div class="flex flex-wrap gap-2">
+                <button type="button" onclick="openManualRankingModal()" class="px-4 py-2.5 rounded-xl btn-secondary-theme text-xs font-extrabold cursor-pointer">
+                  Alterar Ranking
+                </button>
+                <button type="button" onclick="forceManualWeekAdvance()" class="px-4 py-2.5 rounded-xl btn-primary-theme text-xs font-extrabold cursor-pointer">
+                  Avançar Semana Manualmente
+                </button>
+              </div>
             </div>
           </section>
         </div>
       `;
     }
 
+    async function forceManualWeekAdvance() {
+      state.settings.currentWeek = Number(state.settings.currentWeek || 1) + 1;
+      state.settings.weekCycleKey = `${getMonday0001CycleInfo().cycleKey}_W${state.settings.currentWeek}`;
+      saveLocalState();
+      await cloudSaveDoc('appMeta', 'settings', state.settings);
+      renderHeader();
+      renderCurrentTab();
+      showToast(`Semana avançada para Semana ${state.settings.currentWeek}! Novas tentativas liberadas.`, 'success');
+    }
+
     function renderDevGamesToggleTab(container) {
       container.innerHTML = `
-        <section class="app-card rounded-3xl p-5 sm:p-6 border border-slate-200 shadow-sm space-y-4">
-          <div>
-            <h3 class="text-xl font-bold text-slate-900">Ativar ou Desativar Jogos Semanais</h3>
-            <p class="text-xs sm:text-sm text-slate-600">Escolha quais dos 7 jogos aparecem disponíveis para os catequizandos.</p>
-          </div>
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-            ${GAME_DEFINITIONS.map(g => {
-              const checked = isGameEnabled(g.key);
-              return `
-                <label class="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-3 cursor-pointer">
-                  <div>
-                    <p class="font-bold text-sm text-slate-900">${g.title}</p>
-                    <p class="text-xs text-slate-600">${g.shortDesc}</p>
+        <div class="space-y-5 w-full max-w-full min-w-0">
+          <section class="app-card rounded-3xl p-5 sm:p-6 border border-slate-200 shadow-sm space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <span class="text-xs font-extrabold uppercase text-indigo-700">Catálogo de Atividades</span>
+                <h3 class="text-lg sm:text-xl font-bold text-slate-900">Ativar ou Desativar Jogos</h3>
+                <p class="text-xs sm:text-sm text-slate-600">
+                  Desative jogos temporariamente ou mantenha todos os 7 desafios semanais disponíveis para os catequizandos.
+                </p>
+              </div>
+              <div class="flex gap-2">
+                <button type="button" onclick="setAllGamesEnabled(true)" class="px-3.5 py-2 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-900 text-xs font-extrabold cursor-pointer">
+                  Ativar Todos
+                </button>
+                <button type="button" onclick="setAllGamesEnabled(false)" class="px-3.5 py-2 rounded-xl bg-rose-100 hover:bg-rose-200 text-rose-900 text-xs font-extrabold cursor-pointer">
+                  Desativar Todos
+                </button>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              ${GAME_DEFINITIONS.map(g => {
+                const active = isGameEnabled(g.key);
+                return `
+                  <div class="p-4 rounded-2xl border ${active ? 'bg-white border-slate-200' : 'bg-slate-100 border-slate-300 opacity-75'} flex items-center justify-between gap-3">
+                    <div class="min-w-0">
+                      <h4 class="font-bold text-sm text-slate-900">${g.title}</h4>
+                      <p class="text-xs text-slate-600">${g.shortDesc}</p>
+                    </div>
+                    <button type="button" onclick="toggleSingleGameEnabled('${g.key}')"
+                      class="px-3.5 py-2 rounded-xl text-xs font-extrabold shrink-0 cursor-pointer transition ${
+                        active ? 'bg-emerald-600 hover:bg-emerald-700 text-white' : 'bg-slate-300 hover:bg-slate-400 text-slate-800'
+                      }">
+                      ${active ? 'Ativo' : 'Desativado'}
+                    </button>
                   </div>
-                  <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleGameEnabled('${g.key}', this.checked)" class="w-5 h-5 rounded cursor-pointer" />
-                </label>
-              `;
-            }).join('')}
-          </div>
-        </section>
+                `;
+              }).join('')}
+            </div>
+          </section>
+        </div>
       `;
     }
 
-    async function toggleGameEnabled(gameKey, enabled) {
+    async function toggleSingleGameEnabled(gameKey) {
       if (!state.settings.enabledGames) state.settings.enabledGames = {};
-      state.settings.enabledGames[gameKey] = Boolean(enabled);
+      const nextVal = !isGameEnabled(gameKey);
+      state.settings.enabledGames[gameKey] = nextVal;
+      saveLocalState();
       await cloudSaveDoc('appMeta', 'settings', state.settings);
-      showToast(`Jogo atualizado (${enabled ? 'Ativado' : 'Desativado'}).`, 'success');
+      const found = GAME_DEFINITIONS.find(g => g.key === gameKey);
+      showToast(`${found ? found.title : gameKey}: ${nextVal ? 'Ativado' : 'Desativado'}!`, 'info');
+      renderCurrentTab();
+    }
+
+    async function setAllGamesEnabled(flag) {
+      if (!state.settings.enabledGames) state.settings.enabledGames = {};
+      GAME_DEFINITIONS.forEach(g => {
+        state.settings.enabledGames[g.key] = Boolean(flag);
+      });
+      saveLocalState();
+      await cloudSaveDoc('appMeta', 'settings', state.settings);
+      showToast(flag ? 'Todos os 7 jogos foram ativados!' : 'Todos os jogos foram desativados!', 'info');
+      renderCurrentTab();
     }
 
     function renderDevAdminsTab(container) {
@@ -4915,13 +5032,16 @@
       container.innerHTML = `
         <div class="space-y-5 w-full max-w-full min-w-0">
           <section class="app-card rounded-3xl p-5 border border-slate-200 shadow-sm space-y-4">
-            <h3 class="text-lg sm:text-xl font-bold text-slate-900">Cadastrar Novo Administrador</h3>
-            <form onsubmit="handleAddAdminSubmit(event)" class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <input id="new-adm-name" type="text" required placeholder="Nome completo do administrador" class="px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
-              <input id="new-adm-user" type="text" required placeholder="Usuário de login (ex.: carlos)" class="px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+            <div>
+              <span class="text-xs font-extrabold uppercase text-purple-700">Controle de Acesso Administrativo</span>
+              <h3 class="text-lg sm:text-xl font-bold text-slate-900">Cadastrar Novo Administrador</h3>
+            </div>
+            <form onsubmit="handleAddAdministratorSubmit(event)" class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <input id="new-adm-name" type="text" required placeholder="Nome completo (ex.: Pe. Antônio)" class="px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+              <input id="new-adm-user" type="text" required placeholder="Usuário de login (ex.: antonio)" class="px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
               <input id="new-adm-pass" type="password" required minlength="4" placeholder="Senha do administrador" class="px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
               <button type="submit" class="sm:col-span-3 py-3 rounded-2xl btn-primary-theme font-extrabold text-sm cursor-pointer">
-                Salvar Administrador
+                Adicionar Administrador
               </button>
             </form>
           </section>
@@ -4930,14 +5050,21 @@
             <h3 class="text-lg font-bold text-slate-900">Administradores Cadastrados (${admins.length})</h3>
             <div class="space-y-2.5">
               ${admins.map(a => `
-                <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-3">
+                <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
-                    <p class="font-bold text-sm text-slate-900">${a.name} <span class="text-xs text-indigo-700">(@${a.username})</span></p>
-                    <p class="text-xs text-slate-500">Status: ${a.active !== false ? 'Ativo' : 'Inativo'}</p>
+                    <p class="font-bold text-sm text-slate-900">${a.name} <span class="text-xs font-semibold text-slate-500">(Usuário: ${a.username})</span></p>
+                    <p class="text-xs ${a.active !== false ? 'text-emerald-700' : 'text-rose-700'} font-bold">
+                      Status: ${a.active !== false ? 'Ativo' : 'Bloqueado'}
+                    </p>
                   </div>
-                  <button type="button" onclick="deleteAdminUser('${a.id}')" class="px-3 py-1.5 rounded-xl bg-rose-100 hover:bg-rose-200 text-rose-800 text-xs font-bold cursor-pointer">
-                    Remover
-                  </button>
+                  <div class="flex flex-wrap gap-2">
+                    <button type="button" onclick="toggleAdministratorActive('${a.id}')" class="px-3 py-1.5 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-950 text-xs font-bold cursor-pointer">
+                      ${a.active !== false ? 'Desativar' : 'Reativar'}
+                    </button>
+                    <button type="button" onclick="deleteAdministrator('${a.id}')" class="px-3 py-1.5 rounded-xl bg-rose-100 hover:bg-rose-200 text-rose-800 text-xs font-bold cursor-pointer">
+                      Excluir
+                    </button>
+                  </div>
                 </div>
               `).join('')}
             </div>
@@ -4946,35 +5073,51 @@
       `;
     }
 
-    async function handleAddAdminSubmit(event) {
+    async function handleAddAdministratorSubmit(event) {
       event.preventDefault();
       const name = (document.getElementById('new-adm-name')?.value || '').trim();
       const username = (document.getElementById('new-adm-user')?.value || '').trim();
       const password = (document.getElementById('new-adm-pass')?.value || '').trim();
+
       if (!name || !username || password.length < 4) {
-        showToast('Preencha nome, usuário e senha (mínimo 4 caracteres).', 'warning');
+        showToast('Preencha nome, usuário e senha com pelo menos 4 caracteres.', 'warning');
+        return;
+      }
+
+      if (!Array.isArray(state.administrators)) state.administrators = [];
+      const duplicate = state.administrators.some(a => normalizeTextCompare(a.username) === normalizeTextCompare(username));
+      if (duplicate) {
+        showToast('Já existe um administrador com esse usuário.', 'warning');
         return;
       }
 
       const id = `adm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const rec = { id, name, username, password, active: true };
-      if (!Array.isArray(state.administrators)) state.administrators = [];
       state.administrators.push(rec);
       await cloudSaveDoc('administrators', id, rec);
-      showToast(`Administrador ${name} (@${username}) cadastrado!`, 'success');
+      showToast(`Administrador "${name}" cadastrado com sucesso!`, 'success');
       renderCurrentTab();
     }
 
-    async function deleteAdminUser(adminId) {
-      state.administrators = (state.administrators || []).filter(a => a.id !== adminId);
-      await cloudDeleteDoc('administrators', adminId);
-      showToast('Administrador removido.', 'info');
+    async function toggleAdministratorActive(admId) {
+      const adm = (state.administrators || []).find(a => a.id === admId);
+      if (!adm) return;
+      adm.active = adm.active === false;
+      await cloudSaveDoc('administrators', adm.id, adm);
+      showToast(`Administrador ${adm.name} ${adm.active ? 'ativado' : 'desativado'}.`, 'info');
+      renderCurrentTab();
+    }
+
+    async function deleteAdministrator(admId) {
+      state.administrators = (state.administrators || []).filter(a => a.id !== admId);
+      await cloudDeleteDoc('administrators', admId);
+      showToast('Administrador excluído.', 'info');
       renderCurrentTab();
     }
 
     function renderDevDataAndFirebaseTab(container) {
       const fb = state.settings.firebaseConfig || {};
-      const fullBackupJson = JSON.stringify({
+      const exportPayload = JSON.stringify({
         settings: state.settings,
         students: state.students,
         catechists: state.catechists,
@@ -4993,50 +5136,48 @@
 
       container.innerHTML = `
         <div class="space-y-5 w-full max-w-full min-w-0">
-          <section class="app-card rounded-3xl p-5 sm:p-6 border border-slate-200 shadow-sm space-y-4">
-            <h3 class="text-lg sm:text-xl font-bold text-slate-900">Configuração Firebase Firestore (Sincronização na Nuvem)</h3>
-            <form onsubmit="handleSaveFirebaseConfig(event)" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <input id="fb-api-key" type="text" value="${fb.apiKey || ''}" placeholder="apiKey" class="px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs sm:text-sm" />
-              <input id="fb-auth-domain" type="text" value="${fb.authDomain || ''}" placeholder="authDomain" class="px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs sm:text-sm" />
-              <input id="fb-project-id" type="text" value="${fb.projectId || ''}" placeholder="projectId" class="px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs sm:text-sm" />
-              <input id="fb-storage-bucket" type="text" value="${fb.storageBucket || ''}" placeholder="storageBucket" class="px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs sm:text-sm" />
-              <input id="fb-sender-id" type="text" value="${fb.messagingSenderId || ''}" placeholder="messagingSenderId" class="px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs sm:text-sm" />
-              <input id="fb-app-id" type="text" value="${fb.appId || ''}" placeholder="appId" class="px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs sm:text-sm" />
-              <div class="sm:col-span-2 flex flex-wrap gap-2.5 pt-1">
-                <button type="submit" class="px-5 py-2.5 rounded-xl btn-primary-theme text-xs sm:text-sm font-extrabold cursor-pointer">
-                  Salvar e Conectar Firebase
-                </button>
-                <button type="button" onclick="syncAllWithCloud(true)" class="px-5 py-2.5 rounded-xl btn-accent-theme text-xs sm:text-sm font-extrabold cursor-pointer">
-                  Sincronizar Agora com a Nuvem
-                </button>
+          <!-- Firebase Firestore -->
+          <section class="app-card rounded-3xl p-5 border border-slate-200 shadow-sm space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 class="text-lg font-bold text-slate-900">Sincronização na Nuvem (Firebase Firestore)</h3>
+                <p class="text-xs text-slate-600">
+                  Sincroniza todos os cadastros, conteúdos, missões e pontuações entre diferentes dispositivos.
+                </p>
               </div>
+              <button type="button" onclick="syncAllWithCloud(true)" class="px-4 py-2.5 rounded-xl btn-accent-theme text-xs font-extrabold cursor-pointer self-start sm:self-auto">
+                Sincronizar Agora
+              </button>
+            </div>
+
+            <form onsubmit="handleSaveFirebaseConfig(event)" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <input id="fb-apiKey" type="text" value="${fb.apiKey || ''}" placeholder="apiKey" class="px-3 py-2 rounded-xl border border-slate-300 text-xs" />
+              <input id="fb-authDomain" type="text" value="${fb.authDomain || ''}" placeholder="authDomain" class="px-3 py-2 rounded-xl border border-slate-300 text-xs" />
+              <input id="fb-projectId" type="text" value="${fb.projectId || ''}" placeholder="projectId" class="px-3 py-2 rounded-xl border border-slate-300 text-xs" />
+              <input id="fb-storageBucket" type="text" value="${fb.storageBucket || ''}" placeholder="storageBucket" class="px-3 py-2 rounded-xl border border-slate-300 text-xs" />
+              <input id="fb-messagingSenderId" type="text" value="${fb.messagingSenderId || ''}" placeholder="messagingSenderId" class="px-3 py-2 rounded-xl border border-slate-300 text-xs" />
+              <input id="fb-appId" type="text" value="${fb.appId || ''}" placeholder="appId" class="px-3 py-2 rounded-xl border border-slate-300 text-xs" />
+              <button type="submit" class="sm:col-span-2 py-2.5 rounded-xl btn-primary-theme text-xs sm:text-sm font-extrabold cursor-pointer">
+                Salvar e Conectar Firebase
+              </button>
             </form>
           </section>
 
-          <section class="app-card rounded-3xl p-5 sm:p-6 border border-slate-200 shadow-sm space-y-4">
-            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <h3 class="text-lg sm:text-xl font-bold text-slate-900">Exportar / Importar Backup JSON</h3>
-              <div class="flex flex-wrap gap-2">
-                <button type="button" onclick="copyJsonBackup()" class="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-extrabold cursor-pointer">
-                  Copiar JSON
-                </button>
-                <button type="button" onclick="downloadJsonBackup()" class="px-4 py-2 rounded-xl btn-secondary-theme text-xs font-extrabold cursor-pointer">
-                  Baixar Arquivo .JSON
-                </button>
-              </div>
-            </div>
-
-            <textarea id="json-backup-textarea" rows="8" class="w-full p-3 rounded-2xl border border-slate-300 font-mono text-xs bg-slate-50">${fullBackupJson}</textarea>
-
+          <!-- Exportação e Importação JSON -->
+          <section class="app-card rounded-3xl p-5 border border-slate-200 shadow-sm space-y-4">
+            <h3 class="text-lg font-bold text-slate-900">Exportar / Importar Dados (JSON Completo)</h3>
             <div class="flex flex-wrap gap-2.5">
-              <button type="button" onclick="importJsonFromTextarea()" class="px-5 py-2.5 rounded-xl btn-primary-theme text-xs sm:text-sm font-extrabold cursor-pointer">
-                Importar JSON do Campo Acima
+              <button type="button" onclick="downloadJsonBackup()" class="px-4 py-2.5 rounded-xl btn-primary-theme text-xs font-extrabold cursor-pointer">
+                Baixar Backup JSON (.json)
               </button>
-              <label class="px-5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs sm:text-sm font-extrabold cursor-pointer">
-                Carregar Arquivo .JSON
-                <input type="file" accept=".json,application/json" onchange="handleJsonFileUpload(event)" class="hidden" />
-              </label>
+              <button type="button" onclick="copyJsonBackup()" class="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-extrabold cursor-pointer">
+                Copiar JSON
+              </button>
             </div>
+            <textarea id="json-data-textarea" rows="8" class="w-full p-3 rounded-2xl border border-slate-300 font-mono text-xs bg-slate-50">${exportPayload}</textarea>
+            <button type="button" onclick="importJsonFromTextarea()" class="px-5 py-2.5 rounded-xl btn-secondary-theme text-xs font-extrabold cursor-pointer">
+              Importar e Restaurar JSON
+            </button>
           </section>
         </div>
       `;
@@ -5045,71 +5186,54 @@
     async function handleSaveFirebaseConfig(event) {
       event.preventDefault();
       state.settings.firebaseConfig = {
-        apiKey: (document.getElementById('fb-api-key')?.value || '').trim(),
-        authDomain: (document.getElementById('fb-auth-domain')?.value || '').trim(),
-        projectId: (document.getElementById('fb-project-id')?.value || '').trim(),
-        storageBucket: (document.getElementById('fb-storage-bucket')?.value || '').trim(),
-        messagingSenderId: (document.getElementById('fb-sender-id')?.value || '').trim(),
-        appId: (document.getElementById('fb-app-id')?.value || '').trim()
+        apiKey: (document.getElementById('fb-apiKey')?.value || '').trim(),
+        authDomain: (document.getElementById('fb-authDomain')?.value || '').trim(),
+        projectId: (document.getElementById('fb-projectId')?.value || '').trim(),
+        storageBucket: (document.getElementById('fb-storageBucket')?.value || '').trim(),
+        messagingSenderId: (document.getElementById('fb-messagingSenderId')?.value || '').trim(),
+        appId: (document.getElementById('fb-appId')?.value || '').trim()
       };
       saveLocalState();
-      const ok = await initFirebaseIfConfigured(true);
-      if (ok) {
+      const connected = await initFirebaseIfConfigured(true);
+      if (connected) {
         await syncAllWithCloud(true);
-        startRealtimeCloudListeners();
       }
     }
 
+    function downloadJsonBackup() {
+      const ta = document.getElementById('json-data-textarea');
+      if (!ta) return;
+      const blob = new Blob([ta.value], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `catequese-kids-backup-${getTodayDateStr()}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('Backup JSON baixado!', 'success');
+    }
+
     function copyJsonBackup() {
-      const ta = document.getElementById('json-backup-textarea');
+      const ta = document.getElementById('json-data-textarea');
       if (!ta) return;
       ta.select();
       document.execCommand('copy');
       showToast('JSON copiado para a área de transferência!', 'success');
     }
 
-    function downloadJsonBackup() {
-      const ta = document.getElementById('json-backup-textarea');
-      const content = ta ? ta.value : JSON.stringify(state, null, 2);
-      const blob = new Blob([content], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `catequese-kids-backup-${getTodayDateStr()}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      showToast('Arquivo JSON baixado!', 'success');
-    }
-
-    function handleJsonFileUpload(event) {
-      const file = event.target.files && event.target.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = async (e) => {
-        await applyImportedJsonString(String(e.target.result || ''));
-      };
-      reader.readAsText(file);
-    }
-
     async function importJsonFromTextarea() {
-      const raw = document.getElementById('json-backup-textarea')?.value || '';
-      await applyImportedJsonString(raw);
-    }
-
-    async function applyImportedJsonString(rawText) {
+      const ta = document.getElementById('json-data-textarea');
+      if (!ta) return;
       try {
-        const parsed = JSON.parse(rawText);
-        if (!parsed || typeof parsed !== 'object') {
-          showToast('JSON inválido.', 'error');
-          return;
-        }
-        if (parsed.settings) {
-          state.settings = { ...state.settings, ...parsed.settings };
-        }
-        if (Array.isArray(parsed.students)) state.students = parsed.students;
+        const parsed = JSON.parse(ta.value);
+        if (!parsed || typeof parsed !== 'object') throw new Error('JSON inválido');
+        if (parsed.settings) state.settings = { ...state.settings, ...parsed.settings };
+        if (Array.isArray(parsed.students)) state.students = parsed.students.map(s => ({ ...s, turma: normalizeTurmaName(s.turma) }));
         if (Array.isArray(parsed.catechists)) state.catechists = parsed.catechists;
         if (Array.isArray(parsed.administrators)) state.administrators = parsed.administrators;
-        if (Array.isArray(parsed.turmaContents)) state.turmaContents = parsed.turmaContents;
+        if (Array.isArray(parsed.turmaContents)) state.turmaContents = parsed.turmaContents.map(c => ({ ...c, turma: normalizeTurmaName(c.turma) }));
         if (Array.isArray(parsed.notices)) state.notices = parsed.notices;
         if (Array.isArray(parsed.missions)) state.missions = parsed.missions;
         if (Array.isArray(parsed.missionSubmissions)) state.missionSubmissions = parsed.missionSubmissions;
@@ -5125,109 +5249,106 @@
         await syncAllWithCloud(false);
         renderHeader();
         renderCurrentTab();
-        showToast('Dados JSON importados com sucesso!', 'success');
+        showToast('Dados JSON importados e restaurados com sucesso!', 'success');
       } catch (err) {
-        console.error('Erro ao importar JSON:', err);
-        showToast('Erro ao ler o JSON. Verifique a sintaxe.', 'error');
+        showToast('Erro ao importar JSON: verifique a formatação.', 'error');
       }
     }
 
     function renderDevAppearanceTab(container) {
       const s = state.settings;
       container.innerHTML = `
-        <form onsubmit="handleSaveAppearance(event)" class="app-card rounded-3xl p-5 sm:p-6 border border-slate-200 shadow-sm space-y-4">
-          <h3 class="text-xl font-bold text-slate-900">Aparência, Cores, Tipografia e Identidade</h3>
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Título do Aplicativo</label>
-              <input id="app-cfg-title" type="text" value="${(s.appTitle || '').replace(/"/g, '&quot;')}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
-            </div>
-            <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Subtítulo</label>
-              <input id="app-cfg-subtitle" type="text" value="${(s.appSubtitle || '').replace(/"/g, '&quot;')}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
-            </div>
-          </div>
+        <div class="space-y-5 w-full max-w-full min-w-0">
+          <section class="app-card rounded-3xl p-5 border border-slate-200 shadow-sm space-y-4">
+            <h3 class="text-lg font-bold text-slate-900">Personalização Visual, Cores, Fontes e Textos</h3>
+            <form onsubmit="handleSaveAppearanceSettings(event)" class="space-y-4">
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Título do Aplicativo</label>
+                  <input id="app-cfg-title" type="text" value="${s.appTitle}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Subtítulo do Cabeçalho</label>
+                  <input id="app-cfg-sub" type="text" value="${s.appSubtitle}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+                </div>
+              </div>
 
-          <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
-            <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Cor Primária</label>
-              <input id="app-cfg-primary" type="color" value="${s.primaryColor || '#4f46e5'}" class="w-full h-11 rounded-xl border border-slate-300 cursor-pointer" />
-            </div>
-            <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Cor Secundária</label>
-              <input id="app-cfg-secondary" type="color" value="${s.secondaryColor || '#d97706'}" class="w-full h-11 rounded-xl border border-slate-300 cursor-pointer" />
-            </div>
-            <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Cor Destaque</label>
-              <input id="app-cfg-accent" type="color" value="${s.accentColor || '#059669'}" class="w-full h-11 rounded-xl border border-slate-300 cursor-pointer" />
-            </div>
-            <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Fundo da Tela</label>
-              <input id="app-cfg-bg" type="color" value="${s.bgCanvas || '#f8fafc'}" class="w-full h-11 rounded-xl border border-slate-300 cursor-pointer" />
-            </div>
-            <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Cor do Texto</label>
-              <input id="app-cfg-text" type="color" value="${s.textMain || '#0f172a'}" class="w-full h-11 rounded-xl border border-slate-300 cursor-pointer" />
-            </div>
-          </div>
+              <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Cor Primária</label>
+                  <input id="app-cfg-primary" type="color" value="${s.primaryColor}" class="w-full h-10 rounded-xl border border-slate-300 cursor-pointer" />
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Cor Secundária</label>
+                  <input id="app-cfg-secondary" type="color" value="${s.secondaryColor}" class="w-full h-10 rounded-xl border border-slate-300 cursor-pointer" />
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Cor de Destaque</label>
+                  <input id="app-cfg-accent" type="color" value="${s.accentColor}" class="w-full h-10 rounded-xl border border-slate-300 cursor-pointer" />
+                </div>
+              </div>
 
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Fonte Principal</label>
-              <select id="app-cfg-font" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white font-bold">
-                ${['Inter', 'Nunito', 'Fredoka'].map(f => `<option value="${f}" ${s.fontFamily === f ? 'selected' : ''}>${f}</option>`).join('')}
-              </select>
-            </div>
-            <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Escala de Fonte (${s.fontScale || 1}x)</label>
-              <input id="app-cfg-scale" type="number" step="0.05" min="0.85" max="1.35" value="${s.fontScale || 1}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-bold" />
-            </div>
-          </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Família de Fonte</label>
+                  <select id="app-cfg-font" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white">
+                    <option value="Inter" ${s.fontFamily === 'Inter' ? 'selected' : ''}>Inter (Moderna e Limpa)</option>
+                    <option value="Nunito" ${s.fontFamily === 'Nunito' ? 'selected' : ''}>Nunito (Arredondada e Acolhedora)</option>
+                    <option value="Fredoka" ${s.fontFamily === 'Fredoka' ? 'selected' : ''}>Fredoka (Lúdica Infantil)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1">Escala de Fonte</label>
+                  <select id="app-cfg-scale" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white">
+                    <option value="0.95" ${Number(s.fontScale) === 0.95 ? 'selected' : ''}>Compacta (95%)</option>
+                    <option value="1" ${Number(s.fontScale) === 1 ? 'selected' : ''}>Padrão (100%)</option>
+                    <option value="1.1" ${Number(s.fontScale) === 1.1 ? 'selected' : ''}>Ampliada (110%)</option>
+                  </select>
+                </div>
+              </div>
 
-          <button type="submit" class="px-6 py-3 rounded-2xl btn-primary-theme font-extrabold text-sm cursor-pointer">
-            Aplicar e Salvar Aparência
-          </button>
-        </form>
+              <button type="submit" class="px-6 py-3 rounded-2xl btn-primary-theme font-extrabold text-sm cursor-pointer">
+                Aplicar e Salvar Aparência
+              </button>
+            </form>
+          </section>
+        </div>
       `;
     }
 
-    async function handleSaveAppearance(event) {
+    async function handleSaveAppearanceSettings(event) {
       event.preventDefault();
       state.settings.appTitle = (document.getElementById('app-cfg-title')?.value || '').trim() || 'Catequese Kids - Jornada da Fé';
-      state.settings.appSubtitle = (document.getElementById('app-cfg-subtitle')?.value || '').trim() || 'Aprender, rezar e crescer na fé juntos';
+      state.settings.appSubtitle = (document.getElementById('app-cfg-sub')?.value || '').trim() || 'Aprender, rezar e crescer na fé juntos';
       state.settings.primaryColor = document.getElementById('app-cfg-primary')?.value || '#4f46e5';
       state.settings.secondaryColor = document.getElementById('app-cfg-secondary')?.value || '#d97706';
       state.settings.accentColor = document.getElementById('app-cfg-accent')?.value || '#059669';
-      state.settings.bgCanvas = document.getElementById('app-cfg-bg')?.value || '#f8fafc';
-      state.settings.textMain = document.getElementById('app-cfg-text')?.value || '#0f172a';
       state.settings.fontFamily = document.getElementById('app-cfg-font')?.value || 'Inter';
       state.settings.fontScale = Number(document.getElementById('app-cfg-scale')?.value || 1);
 
       applyThemeAndSettings();
+      saveLocalState();
       await cloudSaveDoc('appMeta', 'settings', state.settings);
-      renderHeader();
-      renderCurrentTab();
       showToast('Aparência salva e aplicada!', 'success');
     }
 
     // =========================================================================
-    // 14. INICIALIZAÇÃO DO APLICATIVO
+    // 15. INICIALIZAÇÃO DO APLICATIVO
     // =========================================================================
     window.addEventListener('DOMContentLoaded', async () => {
       applyThemeAndSettings();
-      const connected = await initFirebaseIfConfigured(false);
       await checkMonday0001AutoRefresh(false);
       renderHeader();
       renderCurrentTab();
 
+      const connected = await initFirebaseIfConfigured(false);
       if (connected) {
         await syncAllWithCloud(false);
-        startRealtimeCloudListeners();
       }
 
       setInterval(() => {
         checkMonday0001AutoRefresh(false);
-      }, 60000);
+      }, 60 * 1000);
     });
   </script>
 </body>
